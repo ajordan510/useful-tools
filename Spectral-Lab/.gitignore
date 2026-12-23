@@ -1,0 +1,6 @@
+.venv/
+.pytest_cache/
+*.h5
+*.hdf5
+*.op2
+*.csv

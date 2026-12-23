@@ -1,0 +1,7 @@
+# Isolated Windows environment for CPython 3.11, including optional adapters.
+numpy>=1.26,<2
+h5py>=3.10,<4
+PyQt6>=6.4,<7
+pyqtgraph>=0.13.7,<0.15
+nidaqmx>=1.0,<2
+pyNastran==1.4.1

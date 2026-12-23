@@ -1,0 +1,4 @@
+$ Virtual test coordinates in metres. Geometry only, no solver model.
+GRID,101,,0.23,0.,0.
+GRID,102,,0.41,0.,0.
+GRID,103,,0.78,0.,0.
