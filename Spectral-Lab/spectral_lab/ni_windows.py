@@ -4,12 +4,13 @@ Signatures and constants follow NI's installed NIDAQmx.h. No reset, analog
 output, or excitation enable entry points. Nothing loads the DLL on import.
 """
 
+from array import array
 import ctypes as ct
 from dataclasses import dataclass
+import math
+import multiprocessing
 import os
 from pathlib import Path
-
-import numpy as np
 
 from .capture import COUNT, RATE
 
@@ -40,6 +41,7 @@ SIGNATURES = {
     "GetAIExcitSrc": (HANDLE, STR, P(I)),
     "GetAICoupling": (HANDLE, STR, P(I)),
     "GetSampClkRate": (HANDLE, P(D)),
+    "StartTask": (HANDLE,),
     "ReadAnalogF64": (HANDLE, I, D, U, P(D), U, P(I), P(U)),
     "ClearTask": (HANDLE,),
 }
@@ -59,14 +61,15 @@ class Device:
 
 
 class Driver:
-    def __init__(self, library=None):
+    def __init__(self, library=None, *, progress=None):
+        self.progress = progress
         if library is None:
             if os.name != "nt":
                 raise OSError("The native hardware check requires Windows and NI-DAQmx.")
             path = Path(os.environ["SystemRoot"]) / "System32" / "nicaiu.dll"
             if not path.is_file():
                 raise OSError("NI-DAQmx library missing. Install NI-DAQmx and restart Windows.")
-            library = ct.WinDLL(str(path), use_last_error=True)
+            library = ct.WinDLL(str(path))
         self.dll = library
         for key, args in SIGNATURES.items():
             function = getattr(library, "DAQmx" + key)
@@ -74,21 +77,32 @@ class Driver:
             function.argtypes = args
 
     def call(self, key, *args):
-        status = getattr(self.dll, "DAQmx" + key)(*args)
+        operation = "DAQmx" + key
+        if len(args) > 1 and isinstance(args[1], bytes) and args[1]:
+            operation += f" [{args[1].decode('ascii')}]"
+        if self.progress:
+            self.progress(operation)
+        try:
+            status = getattr(self.dll, "DAQmx" + key)(*args)
+        except (OSError, ct.ArgumentError) as exc:
+            raise RuntimeError(f"{operation} failed. {exc}") from exc
         if not status:
             return
         # Stop on warnings as well. Do not silently accept a coerced configuration.
         buf = ct.create_string_buffer(4096)
-        if status < 0:
-            self.dll.DAQmxGetExtendedErrorInfo(buf, len(buf))
-        if not buf.value:
-            self.dll.DAQmxGetErrorString(status, buf, len(buf))
+        try:
+            if status < 0:
+                self.dll.DAQmxGetExtendedErrorInfo(buf, len(buf))
+            if not buf.value:
+                self.dll.DAQmxGetErrorString(status, buf, len(buf))
+        except (OSError, ct.ArgumentError) as exc:
+            raise RuntimeError(f"{operation} ({status}). Error lookup failed. {exc}") from exc
         detail = buf.value.decode(errors="replace").strip()
         if status == -200090:
             detail = ("A DAQmx component could not load in this process. "
                       "Check Self-Test in NI MAX, then relaunch Spectral Lab from Windows. "
                       "If both fail, check the NI installation.")
-        raise RuntimeError(f"DAQmx{key} ({status}). {detail}")
+        raise RuntimeError(f"{operation} ({status}). {detail}")
 
     def number(self, key, *args, kind=U):
         value = kind()
@@ -138,11 +152,15 @@ class Driver:
         self.validate(device)
         names = [f"{device.name}/ai{i}".encode("ascii") for i in range(4)]
         handle = HANDLE()
+        failure = None
         try:
             self.call("CreateTask", b"", ct.byref(handle))
+            if not handle.value:
+                raise RuntimeError("DAQmxCreateTask returned an empty task handle.")
             for ch in names:
+                # Match NI's Python binding for an unused custom scale.
                 self.call("CreateAIVoltageChan", handle, ch, b"", CFG_DEFAULT,
-                          -10.0, 10.0, VOLTS, None)
+                          -10.0, 10.0, VOLTS, b"")
                 self.call("SetAIExcitSrc", handle, ch, NONE)
                 self.call("SetAICoupling", handle, ch, AC)
             self.call("CfgSampClkTiming", handle, b"", RATE, RISING, FINITE, COUNT)
@@ -150,17 +168,81 @@ class Driver:
             for ch in names:
                 if (self.number("GetAIExcitSrc", handle, ch, kind=I) != NONE
                         or self.number("GetAICoupling", handle, ch, kind=I) != AC):
-                    raise RuntimeError("Cannot verify AC coupling and excitation off.")
+                    raise RuntimeError(f"{ch.decode()}. Cannot verify AC coupling and excitation off.")
             rate = self.number("GetSampClkRate", handle, kind=D)
-            if not np.isfinite(rate) or rate <= 0:
-                raise ValueError("Invalid sample rate.")
-            data = np.full((4, COUNT), np.nan, dtype=np.float64)
+            if not math.isclose(rate, RATE, rel_tol=1e-6):
+                raise ValueError(f"DAQmxGetSampClkRate returned {rate:g} Hz. Expected {RATE} Hz.")
+            # Keep Qt, NumPy and HDF5 out of the acquisition process during NI calls.
+            data = array("d", [math.nan]) * (4 * COUNT)
+            buffer = (D * len(data)).from_buffer(data)
             count = I()
+            self.call("StartTask", handle)
+            # The last parameter is reserved and must remain NULL.
             self.call("ReadAnalogF64", handle, COUNT, 8.0, BY_CHANNEL,
-                      data.ctypes.data_as(P(D)), data.size, ct.byref(count), None)
-            if count.value != COUNT or not np.isfinite(data).all():
+                      buffer, len(data), ct.byref(count), None)
+            if count.value != COUNT or not all(map(math.isfinite, data)):
                 raise RuntimeError("Incomplete voltage record. Check USB and run Self-Test again.")
-            return rate, data
+        except Exception as exc:
+            failure = exc
+            raise
         finally:
             if handle.value:
-                self.call("ClearTask", handle)
+                try:
+                    self.call("ClearTask", handle)
+                except RuntimeError as cleanup:
+                    if failure is None:
+                        raise
+                    raise RuntimeError(f"{failure}\nCleanup also failed. {cleanup}") from failure
+        return rate, data
+
+
+def _capture_worker(device, pipe):
+    """One finite capture on a fresh process's main thread, without desktop libraries."""
+    with pipe:
+        try:
+            def progress(name):
+                pipe.send(("step", name))
+
+            driver = Driver(progress=progress)
+            result = driver.snapshot(device)
+        except Exception as exc:
+            pipe.send(("error", str(exc)))
+        else:
+            pipe.send(("record", result))
+
+
+def isolated_snapshot(device):
+    """Keep a native fault out of the GUI and report the last NI call on abnormal exit."""
+    import numpy as np
+
+    ctx = multiprocessing.get_context("spawn")
+    reader, writer = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=_capture_worker, args=(device, writer))
+    step = "loading NI-DAQmx"
+    with reader, writer:
+        process.start()
+        writer.close()
+        try:
+            while True:
+                try:
+                    if not reader.poll(45):
+                        raise RuntimeError(f"Capture timed out during {step}.")
+                    tag, value = reader.recv()
+                except (EOFError, OSError) as exc:
+                    raise RuntimeError(f"Capture process stopped during {step}.") from exc
+                if tag != "step":
+                    break
+                step = value
+        finally:
+            process.join(2)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+            code = process.exitcode
+            process.close()
+    if tag == "error":
+        raise RuntimeError(value)
+    if code or tag != "record":
+        raise RuntimeError(f"Capture process failed after {step} (exit {code}).")
+    rate, samples = value
+    return rate, np.frombuffer(samples, dtype=np.float64).reshape(4, COUNT)

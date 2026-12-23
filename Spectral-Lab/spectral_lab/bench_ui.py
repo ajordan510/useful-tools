@@ -5,9 +5,10 @@ from datetime import datetime, timezone
 import numpy as np
 from PyQt6 import QtCore as C, QtWidgets as W
 
+from . import __version__
 from .bench import CHANNEL_PLAN, environment, inventory
 from .capture import COUNT, save_snapshot
-from .ni_windows import Driver
+from .ni_windows import Driver, isolated_snapshot
 from .plots import BLUE, MINT, GOLD, chart, trace
 
 
@@ -38,7 +39,7 @@ def message(text, name=""):
 class HardwareCheck(W.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Spectral Lab  /  USB-4431 hardware check")
+        self.setWindowTitle(f"Spectral Lab v{__version__}  /  USB-4431 hardware check")
         self.resize(1000, 640)
         self.setMinimumSize(875, 565)
         self.job = self.passed = self.record = None
@@ -173,7 +174,7 @@ class HardwareCheck(W.QDialog):
         self.empty.setChecked(False)
         self.selector.setPlaceholderText("No device selected")
         self.log.clear()
-        self.note("Scanning configured NI devices. No acquisition has started.")
+        self.note(f"Spectral Lab v{__version__}   /   Scanning NI devices. No acquisition has started.")
         self.execute("Checking NI-DAQmx…", inventory, self.scanned)
 
     def scanned(self, result):
@@ -205,12 +206,11 @@ class HardwareCheck(W.QDialog):
         device = self.selector.currentData()
         if not self.empty.isChecked() or not device or self.passed != device:
             return
-        self.note(f"Reading {device.name}   /   AI0 to AI3   /   excitation off")
+        self.note(f"Preparing {device.name}   /   AI0 to AI3   /   excitation off")
         # Keep the last completed capture available to save even if a later read fails.
         def read():
-            driver = Driver()
             start = datetime.now(timezone.utc).isoformat()
-            rate, data = driver.snapshot(device)
+            rate, data = isolated_snapshot(device)
             return device.name, start, rate, data
         self.execute("Collecting voltage samples…", read, self.display)
 

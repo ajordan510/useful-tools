@@ -4,15 +4,14 @@ import argparse
 from datetime import datetime, timezone
 from pathlib import Path
 
-import h5py
-import numpy as np
-
 RATE = 12_800
 COUNT = RATE * 2
 
 
 def acquire(device, driver):
     """Read four voltage channels together. Do not fall back on driver errors."""
+    import numpy as np
+
     product = device.product_type.upper().replace(" ", "").replace("-", "")
     if product not in ("USB4431", "NIUSB4431") or device.dev_is_simulated:
         raise ValueError("Select a physical NI USB-4431 by its exact NI MAX name.")
@@ -36,6 +35,9 @@ def acquire(device, driver):
 
 
 def save_snapshot(path, device_name, rate, samples, *, started=None):
+    import h5py
+    import numpy as np
+
     # Exclusive creation protects earlier measurements. Separate schema from simulation.
     with h5py.File(path, "x") as out:
         out.attrs.update(schema="spectral-lab/voltage-check/1", source="NI USB-4431",

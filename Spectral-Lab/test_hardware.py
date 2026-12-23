@@ -1,5 +1,6 @@
 """Test the Windows hardware workflow without accessing any NI device."""
 
+import ctypes as ct
 import os
 from pathlib import Path
 import tempfile
@@ -10,6 +11,7 @@ import h5py
 import numpy as np
 
 from spectral_lab import ni_windows as ni
+from spectral_lab.ni_windows import _capture_worker as run_worker
 from spectral_lab.capture import COUNT, RATE
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -52,6 +54,21 @@ def fake_library():
     return dll
 
 
+def simulated_worker(device, pipe):
+    # Exercise a real Windows spawn and pipe, with no NI library loaded in the child.
+    dll = fake_library()
+    if device.serial == 8:
+        dll.DAQmxGetDevSerialNum.side_effect = OSError("access violation reading 0x0")
+    driver = ni.Driver
+    with patch.object(ni, "Driver", lambda **kw: driver(dll, **kw)):
+        run_worker(device, pipe)
+
+
+def interrupted_worker(device, pipe):
+    pipe.send(("step", "DAQmxStartTask"))
+    pipe.close()
+
+
 class WindowsDriver(unittest.TestCase):
     def setUp(self):
         self.dll = fake_library()
@@ -62,7 +79,8 @@ class WindowsDriver(unittest.TestCase):
         self.dll.DAQmxCreateTask.assert_not_called()
         self.driver.self_test(DEV)
         self.dll.DAQmxSelfTestDevice.assert_called_once_with(b"Dev1")
-        rate, data = self.driver.snapshot(DEV)
+        rate, samples = self.driver.snapshot(DEV)
+        data = np.asarray(samples).reshape(4, COUNT)
         self.assertEqual(rate, RATE)
         self.assertEqual(data.shape, (4, COUNT))
         for i, trace in enumerate(data):
@@ -71,9 +89,85 @@ class WindowsDriver(unittest.TestCase):
                          [(f"Dev1/ai{i}".encode(), ni.NONE) for i in range(4)])
         self.assertEqual(self.dll.DAQmxGetAIExcitSrc.call_count, 4)
         self.assertEqual(self.dll.DAQmxGetAICoupling.call_count, 4)
+        calls = [c[0] for c in self.dll.method_calls]
+        self.assertEqual(calls[-4:], ["DAQmxGetSampClkRate", "DAQmxStartTask",
+                                      "DAQmxReadAnalogF64", "DAQmxClearTask"])
         self.dll.DAQmxClearTask.assert_called_once()
         self.assertFalse(any("Write" in name or "AO" in name or "Reset" in name
                              for name in ni.SIGNATURES))
+
+    def test_native_arguments(self):
+        # Exercise real ctypes conversion at the C boundary without a physical DAQ.
+        proto = getattr(ct, "WINFUNCTYPE", ct.CFUNCTYPE)
+        channels, reads = [], []
+
+        def channel(*args):
+            channels.append(args)
+            return 0
+
+        def read(handle, count, timeout, layout, data, total, actual, reserved):
+            reads.append((handle, count, layout, total, bool(reserved)))
+            np.ctypeslib.as_array(data, shape=(total,))[:] = 0.25
+            actual[0] = count
+            return 0
+
+        self.dll.DAQmxCreateAIVoltageChan = proto(
+            ni.I, *ni.SIGNATURES["CreateAIVoltageChan"])(channel)
+        self.dll.DAQmxReadAnalogF64 = proto(ni.I, *ni.SIGNATURES["ReadAnalogF64"])(read)
+        _, samples = ni.Driver(self.dll).snapshot(DEV)
+        self.assertEqual(channels, [(123, f"Dev1/ai{i}".encode(), b"", -1, -10., 10.,
+                                     ni.VOLTS, b"") for i in range(4)])
+        self.assertEqual(reads, [(123, COUNT, ni.BY_CHANNEL, 4 * COUNT, False)])
+        np.testing.assert_array_equal(samples, np.full(4 * COUNT, 0.25))
+
+    def test_null_handle_stops_before_channel_setup(self):
+        self.dll.DAQmxCreateTask.side_effect = None
+        with self.assertRaisesRegex(RuntimeError, "DAQmxCreateTask.*empty"):
+            self.driver.snapshot(DEV)
+        self.dll.DAQmxCreateAIVoltageChan.assert_not_called()
+        self.dll.DAQmxClearTask.assert_not_called()
+
+    def test_fault_names_channel_and_preserves_cleanup_failure(self):
+        self.dll.DAQmxCreateAIVoltageChan.side_effect = [
+            0, 0, OSError("exception: access violation reading 0x0000000000000000")]
+        self.dll.DAQmxClearTask.side_effect = OSError("cleanup fault")
+        with self.assertRaises(RuntimeError) as error:
+            self.driver.snapshot(DEV)
+        self.assertIn("DAQmxCreateAIVoltageChan [Dev1/ai2] failed. exception: access violation",
+                      str(error.exception))
+        self.assertIn("DAQmxClearTask failed. cleanup fault", str(error.exception))
+        self.dll.DAQmxStartTask.assert_not_called()
+        self.dll.DAQmxClearTask.assert_called_once()
+
+    def test_start_failure_stops_read(self):
+        self.dll.DAQmxStartTask.return_value = -50103
+        self.dll.DAQmxGetExtendedErrorInfo.side_effect = OSError("lookup failed")
+        with self.assertRaisesRegex(RuntimeError, "DAQmxStartTask.*-50103.*lookup failed"):
+            self.driver.snapshot(DEV)
+        self.dll.DAQmxReadAnalogF64.assert_not_called()
+        self.dll.DAQmxClearTask.assert_called_once()
+
+    def test_unexpected_rate_stops_before_start(self):
+        self.dll.DAQmxGetSampClkRate.side_effect = None
+        with self.assertRaisesRegex(ValueError, "DAQmxGetSampClkRate"):
+            self.driver.snapshot(DEV)
+        self.dll.DAQmxStartTask.assert_not_called()
+        self.dll.DAQmxClearTask.assert_called_once()
+
+    @patch.object(ni, "_capture_worker", simulated_worker)
+    def test_child_record_and_fault(self):
+        rate, data = ni.isolated_snapshot(DEV)
+        self.assertEqual(rate, RATE)
+        self.assertEqual(data.shape, (4, COUNT))
+        for i, trace in enumerate(data):
+            np.testing.assert_array_equal(trace, np.full(COUNT, i + 0.125))
+        with self.assertRaisesRegex(RuntimeError, "DAQmxGetDevSerialNum.*access violation"):
+            ni.isolated_snapshot(ni.Device("Dev1", DEV.product, False, 8))
+
+    @patch.object(ni, "_capture_worker", interrupted_worker)
+    def test_worker_exits_during_capture(self):
+        with self.assertRaisesRegex(RuntimeError, "process stopped during DAQmxStartTask"):
+            ni.isolated_snapshot(DEV)
 
     def test_wrong_unit_or_identity_change(self):
         for device in (ni.Device("Dev1", DEV.product, True, 7),
@@ -131,6 +225,9 @@ class Panel(unittest.TestCase):
         self.module = bench_ui
         self.driver = MagicMock()
         self.driver.snapshot.return_value = RATE, np.zeros((4, COUNT))
+        capture = patch.object(bench_ui, "isolated_snapshot", self.driver.snapshot)
+        capture.start()
+        self.addCleanup(capture.stop)
         self.dq = patch.object(bench_ui, "Driver", return_value=self.driver)
         self.dq.start()
         self.addCleanup(self.dq.stop)
@@ -188,6 +285,20 @@ class Panel(unittest.TestCase):
         self.assertFalse(self.panel.capture.isEnabled())
         self.assertIn("disconnected", self.panel.events.toPlainText())
         self.driver.snapshot.assert_not_called()
+
+    def test_capture_fault_requires_new_self_test(self):
+        view = self.panel
+        self.driver.snapshot.side_effect = RuntimeError("DAQmxReadAnalogF64 failed. access violation")
+        view.empty.click()
+        view.test.click()
+        self.wait()
+        view.capture.click()
+        self.wait()
+        self.assertIn("DAQmxReadAnalogF64 failed", view.events.toPlainText())
+        self.assertFalse(view.capture.isEnabled())
+        self.assertFalse(view.save.isEnabled())
+        self.assertTrue(view.test.isEnabled())
+        self.assertEqual(view.tabs.currentIndex(), 0)
 
     def test_simulated_device_and_scan_failure(self):
         self.query.return_value = "26.8", [ni.Device("Demo", DEV.product, True, 0)]

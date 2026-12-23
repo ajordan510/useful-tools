@@ -1,6 +1,6 @@
 # Spectral Lab
 
-**v0.2 · Windows desktop preview · 23 December 2026**
+**v0.2.1 · Windows desktop preview · 23 December 2026**
 
 **Already installed NI-DAQmx?** Close the NI MAX test panels, leave only USB connected and double-click **hardware.bat**. Select the USB-4431, confirm the empty jacks, run **Self-Test**, then choose **Capture 2 seconds**. The hardware screen uses the Windows driver directly. It needs the same desktop Python packages as the simulator and no extra Python driver package.
 
@@ -55,6 +55,10 @@ Use 64-bit Python 3.11. In PowerShell, `python --version` should report 3.11.x. 
 6. Select the physical device. Confirm all BNC jacks are empty and the DAQ is idle. Choose **Run self-test**. The screen checks the product, hardware identity and four inputs. Changing the device or rescanning requires another self-test.
 7. Choose **Capture 2 seconds**. Check for 25,600 finite samples on each of AI0–AI3 at 12,800 samples/s. The screen checks the actual rate, AC coupling and disabled excitation. The graphs show raw volts. The peak and RMS include startup settling. These open-input values are unsuitable for calibration or input noise estimates.
 8. **Save voltage record** writes the last successful capture to a new HDF5 file. Save before another capture or closing the screen. Open in Spectral Edge for review. Keep raw acquisitions outside source control.
+
+### If the capture stops
+
+Close any older Spectral Lab windows and relaunch **hardware.bat**. Check that the title says **v0.2.1**. With the BNCs empty and the NI MAX test panels closed, run the self-test and capture once. Capture runs in a separate process that verifies the same device identity, all four input settings and the sample clock before starting. If it stops, choose **Copy results** and keep the complete message, including the DAQmx function, any channel name and error code. A passing self-test alone does not establish that data transferred. After an error, any available **Last record** is from the previous successful capture.
 
 ### Alternative Python command
 
