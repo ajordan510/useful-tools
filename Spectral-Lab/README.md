@@ -1,6 +1,8 @@
 # Spectral Lab
 
-**v0.1 · Windows desktop preview · 23 December 2026**
+**v0.2 · Windows desktop preview · 23 December 2026**
+
+**Already installed NI-DAQmx?** Close the NI MAX test panels, leave only USB connected and double-click **hardware.bat**. Select the USB-4431, confirm the empty jacks, run **Self-Test**, then choose **Capture 2 seconds**. The hardware screen uses the Windows driver directly. It needs the same desktop Python packages as the simulator and no extra Python driver package.
 
 Start with an impact test. The first engineering goal is to reproduce a beam's modes with a hammer, compare them with SOL 103, and reopen every impact in [Spectral Edge](https://github.com/ajordan510/spectral-edge). Shaker monitoring and control come later. See the [development and verification plan](PLAN.md).
 
@@ -10,11 +12,11 @@ Start with an impact test. The first engineering goal is to reproduce a beam's m
 | Impact review | Inspect force, response and relative force spectrum. Exclude hits, review double contacts and change tips between runs. |
 | Frequency response | Complex H1 accelerance, wrapped phase, coherence, linked cursor and CSV export. |
 | HDF5 | Save and replay simulated runs. Read individual impacts with Spectral Edge. |
-| Hardware check | Read-only software and NI device inventory. No automatic connection at launch. |
-| USB-4431 input check | Separate experimental command for a short voltage snapshot. Tested against a driver double only. |
+| Hardware check | Read-only inventory on opening. Explicit NI Self-Test and input acquisition on a physical USB-4431. |
+| Voltage record | Four simultaneous AC voltage inputs, excitation off, two-second preview and Spectral Edge HDF5 export. |
 | pyNastran | Experimental command to map GRID locations and project real SOL 103 modes. Array mapping tested. Real file checks pending. |
 
-**The desktop plots are simulated.** This release has no live hammer trigger, IEPE enable command, curve fitter, analog output or shaker controller. Leave AO disconnected. Do not treat the simulation as evidence of hardware performance.
+**The impact workbench is simulated.** Only the separate hardware check and voltage command read physical inputs. This release has no live hammer trigger, IEPE enable command, curve fitter, analog output or shaker controller. Leave AO disconnected.
 
 ## 1 · Try the workbench now
 
@@ -49,11 +51,14 @@ Use 64-bit Python 3.11. In PowerShell, `python --version` should report 3.11.x. 
 2. With the USB unit unplugged, use NI's installer. Select the full driver with configuration support and NI Measurement & Automation Explorer (MAX). Accept the Windows administrator prompt if appropriate and restart if requested. No LabVIEW development installation is required for this Python workflow.
 3. Plug the USB-4431 directly into the computer using a known data cable. Open **NI MAX → My System → Devices and Interfaces**. Select the physical USB-4431, note its device name, and run **Self-Test**. A simulated device or a stale listing does not count as a pass.
 4. If Self-Test passes, open **Test Panels → Analog Input**, select a voltage input with excitation off and start briefly. Stop and close the panel so it releases the device. A floating input is only a communication check. It gives no useful noise floor, sensitivity or bias information.
-5. Open **Hardware check** in Spectral Lab. Confirm the driver version, physical device name and four input names. If the device is missing, check NI MAX before troubleshooting Python.
+5. Open **Hardware check** in Spectral Lab or launch **hardware.bat** directly. The initial scan only lists devices. If MAX and Spectral Lab report different results, use **Copy results** to retain the exact message.
+6. Select the physical device. Confirm all BNC jacks are empty and the DAQ is idle. Choose **Run self-test**. The screen checks the product, hardware identity and four inputs. Changing the device or rescanning requires another self-test.
+7. Choose **Capture 2 seconds**. Check for 25,600 finite samples on each of AI0–AI3 at 12,800 samples/s. The screen checks the actual rate, AC coupling and disabled excitation. The graphs show raw volts. The peak and RMS include startup settling. These open-input values are unsuitable for calibration or input noise estimates.
+8. **Save voltage record** writes the last successful capture to a new HDF5 file. Save before another capture or closing the screen. Open in Spectral Edge for review. Keep raw acquisitions outside source control.
 
-### Optional four-channel transfer check
+### Alternative Python command
 
-Run only after the bare-device checks above. Use the exact NI MAX device name in place of `Dev1` and a fresh output filename. This command requests four simultaneous AC voltage inputs, ±10 V range, excitation off, and 25,600 samples per channel at 12,800 samples/s. It creates no output task.
+This optional command uses the Python `nidaqmx` package from **setup.bat**. Run only after the bare-device checks above. Use the exact NI MAX device name in place of `Dev1` and a fresh output filename. This command requests four simultaneous AC voltage inputs, ±10 V range, excitation off, and 25,600 samples per channel at 12,800 samples/s. It creates no output task.
 
 ```powershell
 .\.venv\Scripts\python.exe -m spectral_lab.capture Dev1 "$env:TEMP\usb4431-check.h5"
@@ -64,7 +69,8 @@ The command rejects simulated devices, the wrong product, incomplete reads and i
 | Symptom | Next check |
 | --- | --- |
 | MAX cannot find the unit | Check supported driver, direct USB port, cable and Windows Device Manager. Retest on another port. |
-| MAX works, Python cannot import nidaqmx | Check the interpreter path in Hardware check. Run setup.bat and relaunch. |
+| MAX works, Python cannot import nidaqmx | Use hardware.bat for the native check. For the optional Python command run setup.bat. |
+| DAQmx error −200090 | A driver component could not load in the calling process. Check MAX independently. If MAX passes, compare the Windows desktop launch with the failing environment before reinstalling anything. |
 | Python imports but the DLL is missing | Check the NI-DAQmx system installation and restart Windows. |
 | Device reserved or busy | Close MAX test panels and other programs holding DAQ tasks. |
 | Only a simulated entry appears | Select the connected physical device in MAX and repeat Self-Test. |

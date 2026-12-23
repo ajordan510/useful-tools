@@ -9,7 +9,8 @@
 | Stage | Deliverable | Evidence to move forward |
 | --- | --- | --- |
 | 0.1 · Offline preview | Virtual impact, hit review, complex H1, coherence, file replay, hardware inventory and experimental input and FE commands | Numerical and GUI tests, Spectral Edge round trip. Physical and real solver-file checks remain open. |
-| 0.2 · Input commissioning | USB-4431 voltage capture, configurable sensor registry, one-channel checkout, synchronous scope, continuous raw recorder | MAX passes. Verify actual rate, common time base, calibration, headroom, polarity and shutdown. Stress-test disk and UI load and detect discontinuities. |
+| 0.2 · Bare-device check | USB-4431 discovery, NI Self-Test, two-second four-input voltage capture, plots and HDF5 export | Validate the driver and verify sample counts and the returned clock rate before attaching sensors. |
+| 0.2.x · Instrumented acquisition | Configurable sensor registry, one-channel checkout, synchronous scope, continuous raw recorder | Verify common time base, calibration, headroom, polarity and shutdown. Stress-test disk and UI load and detect discontinuities. |
 | 0.3 · Impact acquisition | Ring buffer, pretrigger, force trigger with hysteresis, holdoff, accept/reject, multiple locations, project replay | Repeat impacts give stable FRFs. Double contacts and overloads remain visible and excluded. Replay reproduces the live estimate. |
 | 0.4 · Modal survey | Roving hammer, test geometry, complex FRF matrix, peak picking, damping estimates, shape display and FRF synthesis | Resolve known synthetic modes and then repeat a beam survey. Check reciprocity and residuals before reporting damping. |
 | 0.5 · Model correlation | BDF mesh, SOL 103 mode overlays, modal assurance criterion (MAC), frequency pairing, optional SOL 111 accelerance comparison | Signed DOF, coordinate transformations, units, normalization and subcase selection pass reference cases. |
@@ -24,7 +25,7 @@ Keep simulated and measured records distinct. The current demo stores engineerin
 
 | Component | Today | Next extension |
 | --- | --- | --- |
-| `bench.py` and `capture.py` | Read-only discovery and explicit voltage check | Separate NI input, simulator and recorded-block replay behind the same interface |
+| `bench.py`, `bench_ui.py`, `ni_windows.py` and `capture.py` | Read-only discovery, explicit self-test, finite read on a worker thread and separate voltage export | Separate NI input, simulator and recorded-block replay behind the same interface |
 | `impact.py` | Fixed beam, force QC, ensemble estimator | Configurable windows, channel overload checks, trigger review and multiple stations |
 | `storage.py` | HDF5 run and complex CSV | Raw volts, calibrated views, checksums, provenance, interrupted-write recovery |
 | `nastran.py` | Signed translational GRID projection | Coordinate transforms, FE mesh, mode pairing and MAC |
@@ -79,7 +80,9 @@ For sinusoidal motion check peak displacement x = a/(2πf)² and peak velocity v
 
 Run `python -m unittest -v` from this folder. To include the optional interoperability test, make the Spectral Edge repository importable on `PYTHONPATH`. Installing pyNastran enables the punch-file test. No test creates a real NI task.
 
-The initial Windows run passed 17 checks with one optional pyNastran file test skipped. The HDF5 reader in Spectral Edge also returned all 54 simulated traces from three six-hit runs with matching samples, time origin and rate. The NI path used a driver double. Real NI hardware, physical sensors, solver file import and shaker behavior remain unverified.
+The initial Windows run passed 17 checks with one optional pyNastran file test skipped. The HDF5 reader in Spectral Edge also returned all 54 simulated traces from three six-hit runs with matching samples, time origin and rate.
+
+Version 0.2 adds [hardware workflow tests](test_hardware.py) with a simulated C library and desktop controls. They cover identity checks, passive configuration readback, data layout, error handling, task release and saving. Separately, a physical USB-4431 passed NI MAX Self-Test and individual open-input voltage reads on AI0 through AI3 at 12.8 kS/s with IEPE off. Those sequential NI MAX reads do not validate simultaneous timing, sensitivity, sensor wiring or calibration.
 
 - [Siemens on impact testing](https://community.sw.siemens.com/articles/en_US/Knowledge/simcenter-testlab-impact-testing) and [FRF estimators and coherence](https://community.sw.siemens.com/articles/en_US/Knowledge/what-is-a-frequency-response-function-frf)
 - [PCB on impact hammers and tips](https://www.pcb.com/sensors-for-test-measurement/impact-hammers)

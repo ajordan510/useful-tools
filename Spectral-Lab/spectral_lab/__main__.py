@@ -5,7 +5,7 @@ import sys
 from PyQt6 import QtCore as C, QtGui as G, QtWidgets as W
 
 from . import __version__
-from .bench import CHANNEL_PLAN, report
+from .bench_ui import HardwareCheck
 from .impact import BAND_DB, MAX_HITS, TIPS, POINTS, Run
 from .plots import FrequencyView, RecordView, BLUE, MINT, GOLD
 from .storage import export_csv, load_run, save_run
@@ -297,25 +297,17 @@ class Workbench(W.QMainWindow):
         self.write(export_csv, "csv")
 
     def hardware(self):
-        dialog = W.QDialog(self)
-        dialog.setWindowTitle("Hardware check  /  Read only")
-        dialog.resize(675, 510)
-        layout = W.QVBoxLayout(dialog)
-        layout.addWidget(label("NI USB-4431   /   Planned channels", "heading"))
-        for name, model, note in CHANNEL_PLAN:
-            layout.addWidget(label(f"{name}    •    {model}    /    {note}"))
-        output = W.QPlainTextEdit()
-        output.setReadOnly(True)
-        output.setPlainText(report())
-        layout.addWidget(output)
-        layout.addWidget(button("Close", dialog.accept))
-        dialog.exec()
+        HardwareCheck(self).exec()
 
 
 def main():
     app = W.QApplication(sys.argv)
     app.setStyle("Fusion")
-    window = Workbench()
+    if "--hardware" in sys.argv:
+        window = HardwareCheck()
+        window.setStyleSheet(STYLE)
+    else:
+        window = Workbench()
     window.show()
     sys.exit(app.exec())
 

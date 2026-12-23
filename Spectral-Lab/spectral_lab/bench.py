@@ -13,7 +13,7 @@ CHANNEL_PLAN = (
 )
 
 
-def report():
+def environment():
     lines = [f"Python {platform.python_version()}  /  {platform.system()} {platform.version()}",
              sys.executable, ""]
     for name in ("numpy", "h5py", "PyQt6", "pyqtgraph", "pyNastran", "nidaqmx"):
@@ -21,27 +21,32 @@ def report():
             lines.append(f"{name:14}  {version(name)}")
         except PackageNotFoundError:
             lines.append(f"{name:14}  missing")
-    lines.append("")
+    return "\n".join(lines)
+
+
+def inventory():
+    from .ni_windows import Driver
+    driver = Driver()
+    return driver.version(), driver.devices()
+
+
+def report():
+    lines = [environment(), ""]
     try:
-        from nidaqmx.system import System
-        system = System.local()
-        lines.append("NI-DAQmx " + ".".join(map(str, system.driver_version)))
-        found = False
-        for device in system.devices:
-            kind = "SIMULATED" if device.dev_is_simulated else "configured"
-            lines.append(f"{device.name}   {device.product_type}   [{kind}]")
-            if "USB4431" in device.product_type.replace("-", "").replace(" ", "").upper():
-                lines.append("Inputs   " + ", ".join(c.name for c in device.ai_physical_chans))
-                found |= not device.dev_is_simulated
-        if found:
+        runtime, devices = inventory()
+        lines.append("NI-DAQmx " + runtime)
+        for device in devices:
+            kind = "SIMULATED" if device.simulated else "configured"
+            lines.append(f"{device.name}   {device.product}   [{kind}]")
+        if any(device.eligible for device in devices):
             lines.append("USB-4431 listed. Confirm connection with Self-Test in NI MAX.")
         else:
             lines.append("No physical USB-4431 listed. Check USB and NI MAX.")
-    except ModuleNotFoundError as exc:
-        lines.extend([str(exc), "Run setup.bat for Python dependencies. Install NI-DAQmx separately."])
     except Exception as exc:  # Missing DLLs and driver errors vary by DAQmx version.
         lines.extend([f"NI query failed: {exc}", "Check the driver installation and NI MAX."])
-    lines.extend(["", "Inventory only. No input or output task started."])
+    lines.extend(["", "The Windows hardware check uses NI-DAQmx directly.",
+                  "The Python nidaqmx and pyNastran packages are optional here.",
+                  "Inventory only. No input or output task started."])
     return "\n".join(lines)
 
 

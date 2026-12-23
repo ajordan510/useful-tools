@@ -35,14 +35,14 @@ def acquire(device, driver):
     return rate, samples
 
 
-def save_snapshot(path, device_name, rate, samples):
+def save_snapshot(path, device_name, rate, samples, *, started=None):
     # Exclusive creation protects earlier measurements. Separate schema from simulation.
     with h5py.File(path, "x") as out:
         out.attrs.update(schema="spectral-lab/voltage-check/1", source="NI USB-4431",
                          device=device_name, requested_rate=RATE, coupling="AC", iepe=False)
         group = out.create_group("flight_001")
         group.create_group("metadata").attrs.update(
-            flight_id="DAQ check", date=datetime.now(timezone.utc).isoformat(),
+            flight_id="DAQ check", date=started or datetime.now(timezone.utc).isoformat(),
             duration=COUNT/rate, description="Open inputs, uncalibrated voltage check",
             vehicle="Bench", test_type="Commissioning")
         channels = group.create_group("channels")
