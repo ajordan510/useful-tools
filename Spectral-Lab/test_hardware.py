@@ -1,18 +1,19 @@
 """Test the Windows hardware workflow without accessing any NI device."""
 
 import ctypes as ct
+from datetime import datetime
 import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import h5py
 import numpy as np
 
 from spectral_lab import ni_windows as ni
 from spectral_lab.ni_windows import _capture_worker as run_worker
-from spectral_lab.capture import COUNT, RATE
+from spectral_lab.capture import COUNT, RATE, SETTLE_SECONDS, load_snapshot, save_snapshot, voltage_summary
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -54,17 +55,17 @@ def fake_library():
     return dll
 
 
-def simulated_worker(device, pipe):
+def simulated_worker(device, pipe, settle):
     # Exercise a real Windows spawn and pipe, with no NI library loaded in the child.
     dll = fake_library()
     if device.serial == 8:
         dll.DAQmxGetDevSerialNum.side_effect = OSError("access violation reading 0x0")
     driver = ni.Driver
-    with patch.object(ni, "Driver", lambda **kw: driver(dll, **kw)):
-        run_worker(device, pipe)
+    with patch.object(ni, "Driver", lambda **kw: driver(dll, **kw)), patch.object(ni.time, "sleep"):
+        run_worker(device, pipe, settle)
 
 
-def interrupted_worker(device, pipe):
+def interrupted_worker(device, pipe, settle):
     pipe.send(("step", "DAQmxStartTask"))
     pipe.close()
 
@@ -79,7 +80,8 @@ class WindowsDriver(unittest.TestCase):
         self.dll.DAQmxCreateTask.assert_not_called()
         self.driver.self_test(DEV)
         self.dll.DAQmxSelfTestDevice.assert_called_once_with(b"Dev1")
-        rate, samples = self.driver.snapshot(DEV)
+        rate, samples, started = self.driver.snapshot(DEV)
+        self.assertIsNotNone(datetime.fromisoformat(started).tzinfo)
         data = np.asarray(samples).reshape(4, COUNT)
         self.assertEqual(rate, RATE)
         self.assertEqual(data.shape, (4, COUNT))
@@ -114,7 +116,7 @@ class WindowsDriver(unittest.TestCase):
         self.dll.DAQmxCreateAIVoltageChan = proto(
             ni.I, *ni.SIGNATURES["CreateAIVoltageChan"])(channel)
         self.dll.DAQmxReadAnalogF64 = proto(ni.I, *ni.SIGNATURES["ReadAnalogF64"])(read)
-        _, samples = ni.Driver(self.dll).snapshot(DEV)
+        _, samples, _ = ni.Driver(self.dll).snapshot(DEV)
         self.assertEqual(channels, [(123, f"Dev1/ai{i}".encode(), b"", -1, -10., 10.,
                                      ni.VOLTS, b"") for i in range(4)])
         self.assertEqual(reads, [(123, COUNT, ni.BY_CHANNEL, 4 * COUNT, False)])
@@ -156,13 +158,37 @@ class WindowsDriver(unittest.TestCase):
 
     @patch.object(ni, "_capture_worker", simulated_worker)
     def test_child_record_and_fault(self):
-        rate, data = ni.isolated_snapshot(DEV)
+        updates = []
+        rate, data, started = ni.isolated_snapshot(DEV, settle=True, countdown=updates.append)
+        self.assertEqual(updates, list(range(30, -1, -1)))
+        self.assertIsNotNone(datetime.fromisoformat(started).tzinfo)
         self.assertEqual(rate, RATE)
         self.assertEqual(data.shape, (4, COUNT))
         for i, trace in enumerate(data):
             np.testing.assert_array_equal(trace, np.full(COUNT, i + 0.125))
         with self.assertRaisesRegex(RuntimeError, "DAQmxGetDevSerialNum.*access violation"):
             ni.isolated_snapshot(ni.Device("Dev1", DEV.product, False, 8))
+
+    def test_wait_uses_committed_task_before_start(self):
+        def wait(seconds):
+            self.assertEqual(seconds, 1)
+            self.dll.DAQmxTaskControl.assert_called_once_with(ANY, ni.COMMIT)
+            self.assertEqual(self.dll.DAQmxGetAIExcitSrc.call_count, 4)
+            self.dll.DAQmxStartTask.assert_not_called()
+            self.dll.DAQmxClearTask.assert_not_called()
+
+        with patch.object(ni.time, "sleep", side_effect=wait) as sleep:
+            self.driver.snapshot(DEV, settle=True)
+        self.assertEqual(sleep.call_count, 30)
+        self.dll.DAQmxStartTask.assert_called_once()
+        self.dll.DAQmxClearTask.assert_called_once()
+
+    def test_wait_failure_releases_without_starting(self):
+        with patch.object(ni.time, "sleep", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.driver.snapshot(DEV, settle=True)
+        self.dll.DAQmxStartTask.assert_not_called()
+        self.dll.DAQmxClearTask.assert_called_once()
 
     @patch.object(ni, "_capture_worker", interrupted_worker)
     def test_worker_exits_during_capture(self):
@@ -218,13 +244,39 @@ class WindowsDriver(unittest.TestCase):
         self.dll.DAQmxClearTask.assert_called_once()
 
 
+class VoltageReview(unittest.TestCase):
+    def test_final_mean_and_ac_exclude_startup_and_keep_raw_volts(self):
+        data = np.ones((4, COUNT))
+        data[:, -1280:] = np.tile([-0.02004, -0.01996], 640)
+        before = data.copy()
+        stats = voltage_summary(data, RATE + 0.00014)
+        np.testing.assert_array_equal(data, before)
+        np.testing.assert_allclose(stats[:, 0], 1)
+        np.testing.assert_allclose(stats[:, 1], np.sqrt(np.mean(data**2)))
+        np.testing.assert_allclose(stats[:, 2], -0.02)
+        np.testing.assert_allclose(stats[:, 3], 40e-6)
+
+    def test_corrupt_clock_and_simulation_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "record.h5"
+            save_snapshot(path, "Dev1", RATE, np.zeros((4, COUNT)))
+            with h5py.File(path, "r+") as h:
+                h["flight_001/channels/AI2/time"][0] = 0.001
+            with self.assertRaisesRegex(ValueError, "AI2"):
+                load_snapshot(path)
+            with h5py.File(path, "r+") as h:
+                h.attrs["schema"] = "simulation"
+            with self.assertRaisesRegex(ValueError, "open-input"):
+                load_snapshot(path)
+
+
 class Panel(unittest.TestCase):
     def setUp(self):
         from spectral_lab import bench_ui
         self.app = bench_ui.W.QApplication.instance() or bench_ui.W.QApplication([])
         self.module = bench_ui
         self.driver = MagicMock()
-        self.driver.snapshot.return_value = RATE, np.zeros((4, COUNT))
+        self.driver.snapshot.return_value = RATE, np.zeros((4, COUNT)), "2026-12-23T22:00:00+00:00"
         capture = patch.object(bench_ui, "isolated_snapshot", self.driver.snapshot)
         capture.start()
         self.addCleanup(capture.stop)
@@ -259,7 +311,7 @@ class Panel(unittest.TestCase):
         self.assertTrue(view.capture.isEnabled())
         view.capture.click()
         self.wait()
-        self.driver.snapshot.assert_called_once_with(DEV)
+        self.driver.snapshot.assert_called_once_with(DEV, settle=True, countdown=ANY)
         self.assertTrue(view.save.isEnabled())
         self.assertEqual(view.tabs.currentIndex(), 1)
         with tempfile.TemporaryDirectory() as tmp:
@@ -270,12 +322,45 @@ class Panel(unittest.TestCase):
             with h5py.File(path) as src:
                 self.assertEqual(src.attrs["device"], "Dev1")
                 self.assertFalse(src.attrs["iepe"])
+                self.assertEqual(src.attrs["post_commit_wait_s"], SETTLE_SECONDS)
                 self.assertEqual(src["flight_001/metadata"].attrs["date"], view.record[1])
                 self.assertEqual(src["flight_001/channels/AI3/data"].shape, (COUNT,))
         view.empty.click()
         self.assertFalse(view.capture.isEnabled())
         view.empty.click()
         self.assertFalse(view.capture.isEnabled())
+
+    def test_replay_old_file_and_zoom_without_acquisition(self):
+        view = self.panel
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old.h5"
+            data = np.tile(np.exp(-np.arange(COUNT) / (RATE * .22)), (4, 1))
+            save_snapshot(path, "Dev1", RATE, data)
+            with patch.object(self.module.W.QFileDialog, "getOpenFileName",
+                              return_value=(str(path), "")):
+                view.open.click()
+        self.assertIn("File replay", view.status.text())
+        self.assertIn("AC wait unrecorded", view.events.toPlainText())
+        self.assertFalse(view.save.isEnabled())
+        self.assertFalse(view.capture.isEnabled())
+        view.tail.click()
+        np.testing.assert_allclose(view.plots[0].viewRange()[0], [1.9, 2])
+        view.tail.click()
+        np.testing.assert_allclose(view.plots[0].viewRange()[0], [0, 2])
+        np.testing.assert_array_equal(view.record[3], data)
+        self.driver.snapshot.assert_not_called()
+        self.driver.self_test.assert_not_called()
+
+    def test_quick_check_without_wait(self):
+        view = self.panel
+        view.settle.click()
+        view.empty.click()
+        view.test.click()
+        self.wait()
+        view.capture.click()
+        self.wait()
+        self.driver.snapshot.assert_called_once_with(DEV, settle=False, countdown=ANY)
+        self.assertEqual(view.record[-1], 0)
 
     def test_failed_test_prevents_read(self):
         self.driver.self_test.side_effect = RuntimeError("Device disconnected")

@@ -4,3 +4,5 @@
 *.hdf5
 *.op2
 *.csv
+*.slab.json
+*.review.json

@@ -10,8 +10,9 @@
 | --- | --- | --- |
 | 0.1 · Offline preview | Virtual impact, hit review, complex H1, coherence, file replay, hardware inventory and experimental input and FE commands | Numerical and GUI tests, Spectral Edge round trip. Physical and real solver-file checks remain open. |
 | 0.2 · Bare-device check | USB-4431 discovery, NI Self-Test, two-second four-input voltage capture, plots and HDF5 export | Validate the driver and verify sample counts and the returned clock rate before attaching sensors. |
-| 0.2.x · Instrumented acquisition | Configurable sensor registry, one-channel checkout, synchronous scope, continuous raw recorder | Verify common time base, calibration, headroom, polarity and shutdown. Stress-test disk and UI load and detect discontinuities. |
-| 0.3 · Impact acquisition | Ring buffer, pretrigger, force trigger with hysteresis, holdoff, accept/reject, multiple locations, project replay | Repeat impacts give stable FRFs. Double contacts and overloads remain visible and excluded. Replay reproduces the live estimate. |
+| 0.3.0 · Instrumentation and acquisition | Configurable sensor registry, one-channel checkout, synchronous scope, continuous raw recorder | Verify common time base, calibration, headroom, polarity and shutdown. Stress-test disk and UI load and detect discontinuities. |
+| 0.3.2 · Impact testing | Live hit checks, recorded review, contact separation, excitation bandwidth and saved decisions | Verify against single and double hits, trigger sweeps, range faults and a physical hammer checkout. |
+| 0.3.x · Impact acquisition | Full response windows, decay checks, multiple locations and project replay | Repeat impacts give stable FRFs. Double contacts and overloads remain visible and excluded. Replay reproduces the live estimate. |
 | 0.4 · Modal survey | Roving hammer, test geometry, complex FRF matrix, peak picking, damping estimates, shape display and FRF synthesis | Resolve known synthetic modes and then repeat a beam survey. Check reciprocity and residuals before reporting damping. |
 | 0.5 · Model correlation | BDF mesh, SOL 103 mode overlays, modal assurance criterion (MAC), frequency pairing, optional SOL 111 accelerance comparison | Signed DOF, coordinate transformations, units, normalization and subcase selection pass reference cases. |
 | 0.6 · Shaker monitoring | Passive time, FFT, PSD, RMS, peak and band alarms. Record independently of graphics. Test controller logic in simulation. | Inject disconnects, stale feedback, clipping, delayed reads, overruns, out-of-band response and power interruption. Prove the independent protection path. |
@@ -19,14 +20,16 @@
 
 ## How the pieces fit
 
-Keep PyQt6 and pyqtgraph for the desktop, NumPy for the numerical core and HDF5 for interchange with Spectral Edge. The GUI submits requests and displays reduced copies of the data. A future DAQ worker will own the hardware task and sample counter. A separate writer must preserve every full-rate block or explicitly mark the run invalid. The acquisition clock comes from the DAQ. Plot refresh and Python timers cannot establish measurement time or an independent protective trip.
+Keep PyQt6 and pyqtgraph for the desktop, NumPy for the numerical core and HDF5 for interchange with Spectral Edge. The GUI submits requests and displays reduced copies of the data. A separate NI process owns the hardware task and sample counter. A session thread writes full-rate blocks to HDF5 and publishes the latest available display frame. An incomplete recording is marked invalid. The acquisition clock comes from the DAQ. Plot refresh and Python timers cannot establish measurement time or an independent protective trip.
 
 Keep simulated and measured records distinct. The current demo stores engineering-unit traces, one hit per Spectral Edge flight, with time zero at simulated contact. The bare-device command writes volts in its own schema. The next format should preserve immutable input volts plus actual rate, sample indices, UTC start, device ID, channel settings, overload flags, calibration version, test article, boundary condition, head and tip, signed location, reviewer and processing history. Store derived quantities separately so a corrected calibration can be reapplied. Log each station change as a new ensemble.
 
 | Component | Today | Next extension |
 | --- | --- | --- |
-| `bench.py`, `bench_ui.py`, `ni_windows.py` and `capture.py` | Read-only discovery, explicit self-test, finite read on a worker thread and separate voltage export | Separate NI input, simulator and recorded-block replay behind the same interface |
-| `impact.py` | Fixed beam, force QC, ensemble estimator | Configurable windows, channel overload checks, trigger review and multiple stations |
+| `bench.py`, `bench_ui.py`, `ni_windows.py` and `capture.py` | Read-only discovery, explicit self-test, finite acquisition in a separate process, voltage export and replay | Verify the new continuous path on physical inputs |
+| `studio.py`, `instruments.py`, `session.py`, `ni_stream.py`, `live.py` and `recording.py` | Channel profiles, simulation, USB input, streaming HDF5, replay, AI0 triggering and spectra | Verify the hardware and build a measured impact ensemble with review and FRFs |
+| `impact_review.py` and `impact_ui.py` | Raw AI0 impact decisions, range checks on enabled inputs, review files and CSV | Validate on a mounted article across tip types and operators. Extend response checks beyond 100 ms. |
+| `impact.py` | Fixed beam, simulated force QC, ensemble estimator | Configurable windows, measured FRFs and multiple stations |
 | `storage.py` | HDF5 run and complex CSV | Raw volts, calibrated views, checksums, provenance, interrupted-write recovery |
 | `nastran.py` | Signed translational GRID projection | Coordinate transforms, FE mesh, mode pairing and MAC |
 | `__main__.py` and `plots.py` | Native hit table and linked plots | Scope, station navigator, geometry view and alarm history |
@@ -78,11 +81,17 @@ For sinusoidal motion check peak displacement x = a/(2πf)² and peak velocity v
 
 ## Verification record and sources
 
+The 0.3.0 desktop adds Instrumentation and Acquisition. A two-minute synthetic run at 12.8 kS/s per input reproduced 6,144,000 raw samples and their timestamps through the Spectral Edge reader. The detector found 60 impact events including 15 deliberate double contacts. The continuous path has replayed a measured four-channel v0.2.1 voltage check. Passive AI2 monitoring displayed 197,120 samples at 12.8 kS/s on the USB-4431. The first powered check stopped on an AI2 open-circuit report before any block reached the display. Version 0.3.1 separates this fault from the final IEPE shutdown readback. Simulated tests cover an open input with successful or failed shutdown. Verify the physical signal chain and independently check shutdown before closing this milestone. See the [workspace procedure](README.md#first-session).
+
+The replacement cable allowed a powered AI2 recording. The separate powered AI0 hammer checkout now serves as an optional local regression in [test_impact_review.py](test_impact_review.py). The first of six hits contains a second pulse around 14% of the primary, 59 ms later. Repeat the review with 0.030, 0.100 and 0.200 V triggers. Five strikes should pass throughout. The low trigger also exposes a one-sample spike. The high trigger exceeds the second pulse amplitude. The next experiment needs synchronous force and mounted response, plus a decay window sized for the specimen.
+
 Run `python -m unittest -v` from this folder. To include the optional interoperability test, make the Spectral Edge repository importable on `PYTHONPATH`. Installing pyNastran enables the punch-file test. No test creates a real NI task.
 
 The initial Windows run passed 17 checks with one optional pyNastran file test skipped. The HDF5 reader in Spectral Edge also returned all 54 simulated traces from three six-hit runs with matching samples, time origin and rate.
 
 Version 0.2 adds [hardware workflow tests](test_hardware.py) with a simulated C library and desktop controls. They cover identity checks, passive configuration readback, data layout, error handling, task release and saving. Separately, a physical USB-4431 passed NI MAX Self-Test and individual open-input voltage reads on AI0 through AI3 at 12.8 kS/s with IEPE off. Those sequential NI MAX reads do not validate simultaneous timing, sensitivity, sensor wiring or calibration.
+
+Version 0.2.1 passed the physical four-channel transfer check in one AI task on the USB-4431. Spectral Edge read all 25,600 samples per channel and matching time vectors from the exported HDF5 file. The open inputs exhibited different startup transients. Version 0.2.2 adds a post-commit settling countdown and the ability to replay the original file, zoom to the last 100 ms and compare mean and mean-removed RMS. Replay has been tested with the physical recording. A second physical capture with the wait enabled and a later common-source check are still pending.
 
 - [Siemens on impact testing](https://community.sw.siemens.com/articles/en_US/Knowledge/simcenter-testlab-impact-testing) and [FRF estimators and coherence](https://community.sw.siemens.com/articles/en_US/Knowledge/what-is-a-frequency-response-function-frf)
 - [PCB on impact hammers and tips](https://www.pcb.com/sensors-for-test-measurement/impact-hammers)

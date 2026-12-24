@@ -7,12 +7,14 @@ output, or excitation enable entry points. Nothing loads the DLL on import.
 from array import array
 import ctypes as ct
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
 import multiprocessing
 import os
 from pathlib import Path
+import time
 
-from .capture import COUNT, RATE
+from .capture import COUNT, RATE, SETTLE_SECONDS
 
 I, U, D = ct.c_int32, ct.c_uint32, ct.c_double
 HANDLE, STR = ct.c_void_p, ct.c_char_p
@@ -147,7 +149,7 @@ class Driver:
         self.validate(device)
         self.call("SelfTestDevice", device.name.encode("ascii"))
 
-    def snapshot(self, device):
+    def snapshot(self, device, *, settle=False, countdown=None):
         """Two seconds of AC voltage, no sensor power. Always release the task."""
         self.validate(device)
         names = [f"{device.name}/ai{i}".encode("ascii") for i in range(4)]
@@ -172,10 +174,20 @@ class Driver:
             rate = self.number("GetSampClkRate", handle, kind=D)
             if not math.isclose(rate, RATE, rel_tol=1e-6):
                 raise ValueError(f"DAQmxGetSampClkRate returned {rate:g} Hz. Expected {RATE} Hz.")
+            # NI USB-443x Calibration Procedure, p. 5. Wait with the same task
+            # committed, after AC coupling has actually been applied to the inputs.
+            if settle:
+                for remaining in range(SETTLE_SECONDS, 0, -1):
+                    if countdown:
+                        countdown(remaining)
+                    time.sleep(1)
+                if countdown:
+                    countdown(0)
             # Keep Qt, NumPy and HDF5 out of the acquisition process during NI calls.
             data = array("d", [math.nan]) * (4 * COUNT)
             buffer = (D * len(data)).from_buffer(data)
             count = I()
+            started = datetime.now(timezone.utc).isoformat()
             self.call("StartTask", handle)
             # The last parameter is reserved and must remain NULL.
             self.call("ReadAnalogF64", handle, COUNT, 8.0, BY_CHANNEL,
@@ -193,31 +205,34 @@ class Driver:
                     if failure is None:
                         raise
                     raise RuntimeError(f"{failure}\nCleanup also failed. {cleanup}") from failure
-        return rate, data
+        return rate, data, started
 
 
-def _capture_worker(device, pipe):
+def _capture_worker(device, pipe, settle):
     """One finite capture on a fresh process's main thread, without desktop libraries."""
     with pipe:
         try:
             def progress(name):
                 pipe.send(("step", name))
 
+            def countdown(seconds):
+                pipe.send(("settling", seconds))
+
             driver = Driver(progress=progress)
-            result = driver.snapshot(device)
+            result = driver.snapshot(device, settle=settle, countdown=countdown)
         except Exception as exc:
             pipe.send(("error", str(exc)))
         else:
             pipe.send(("record", result))
 
 
-def isolated_snapshot(device):
+def isolated_snapshot(device, *, settle=False, countdown=None):
     """Keep a native fault out of the GUI and report the last NI call on abnormal exit."""
     import numpy as np
 
     ctx = multiprocessing.get_context("spawn")
     reader, writer = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=_capture_worker, args=(device, writer))
+    process = ctx.Process(target=_capture_worker, args=(device, writer, settle))
     step = "loading NI-DAQmx"
     with reader, writer:
         process.start()
@@ -230,9 +245,14 @@ def isolated_snapshot(device):
                     tag, value = reader.recv()
                 except (EOFError, OSError) as exc:
                     raise RuntimeError(f"Capture process stopped during {step}.") from exc
-                if tag != "step":
+                if tag == "settling":
+                    step = "AC settling"
+                    if countdown:
+                        countdown(value)
+                elif tag == "step":
+                    step = value
+                else:
                     break
-                step = value
         finally:
             process.join(2)
             if process.is_alive():
@@ -244,5 +264,5 @@ def isolated_snapshot(device):
         raise RuntimeError(value)
     if code or tag != "record":
         raise RuntimeError(f"Capture process failed after {step} (exit {code}).")
-    rate, samples = value
-    return rate, np.frombuffer(samples, dtype=np.float64).reshape(4, COUNT)
+    rate, samples, started = value
+    return rate, np.frombuffer(samples, dtype=np.float64).reshape(4, COUNT), started

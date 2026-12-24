@@ -6,6 +6,22 @@ from pathlib import Path
 
 RATE = 12_800
 COUNT = RATE * 2
+SETTLE_SECONDS = 30
+TAIL_SECONDS = 0.100
+
+
+def voltage_summary(samples, rate):
+    """Whole-record statistics and a short mean-removed comparison, in volts."""
+    import numpy as np
+
+    data = np.asarray(samples, dtype=np.float64)
+    if data.shape != (4, COUNT) or not np.isfinite(data).all():
+        raise ValueError("Expected a complete four-channel voltage record.")
+    if not np.isfinite(rate) or not 1 <= round(TAIL_SECONDS * rate) <= COUNT:
+        raise ValueError("The final 100 ms cannot be resolved at this rate.")
+    tail = data[:, -round(TAIL_SECONDS * rate):]
+    return np.column_stack((np.max(np.abs(data), axis=1), np.sqrt(np.mean(data**2, axis=1)),
+                            tail.mean(axis=1), tail.std(axis=1)))
 
 
 def acquire(device, driver):
@@ -34,7 +50,7 @@ def acquire(device, driver):
     return rate, samples
 
 
-def save_snapshot(path, device_name, rate, samples, *, started=None):
+def save_snapshot(path, device_name, rate, samples, *, started=None, settle_seconds=None):
     import h5py
     import numpy as np
 
@@ -42,6 +58,8 @@ def save_snapshot(path, device_name, rate, samples, *, started=None):
     with h5py.File(path, "x") as out:
         out.attrs.update(schema="spectral-lab/voltage-check/1", source="NI USB-4431",
                          device=device_name, requested_rate=RATE, coupling="AC", iepe=False)
+        if settle_seconds is not None:
+            out.attrs["post_commit_wait_s"] = settle_seconds
         group = out.create_group("flight_001")
         group.create_group("metadata").attrs.update(
             flight_id="DAQ check", date=started or datetime.now(timezone.utc).isoformat(),
@@ -54,6 +72,40 @@ def save_snapshot(path, device_name, rate, samples, *, started=None):
                                  description="AC voltage / IEPE off")
             channel.create_dataset("time", data=np.arange(COUNT) / rate)
             channel.create_dataset("data", data=trace)
+
+
+def load_snapshot(path):
+    """Read voltage checks only. No NI device or task is needed for replay."""
+    import h5py
+    import numpy as np
+
+    with h5py.File(path, "r") as src:
+        if (src.attrs.get("schema") != "spectral-lab/voltage-check/1"
+                or src.attrs.get("source") != "NI USB-4431"
+                or src.attrs.get("coupling") != "AC" or src.attrs.get("iepe", True)):
+            raise ValueError("Choose a Spectral Lab open-input USB-4431 voltage check.")
+        group = src["flight_001"]
+        channels = group["channels"]
+        rate = float(channels["AI0"].attrs["sample_rate"])
+        if not np.isfinite(rate) or not 1 <= round(TAIL_SECONDS * rate) <= COUNT:
+            raise ValueError("Invalid sample rate in voltage file.")
+        delay = src.attrs.get("post_commit_wait_s")
+        if delay is not None:
+            delay = float(delay)
+            if not np.isfinite(delay) or delay < 0:
+                raise ValueError("Invalid AC settling interval in voltage file.")
+        seconds = np.arange(COUNT) / rate
+        samples = np.empty((4, COUNT))
+        for i in range(4):
+            channel = channels[f"AI{i}"]
+            if (channel.attrs["units"] != "V" or channel.attrs["sample_rate"] != rate
+                    or channel["data"].shape != (COUNT,) or channel["time"].shape != (COUNT,)
+                    or not np.array_equal(channel["time"][:], seconds)):
+                raise ValueError(f"AI{i} has an inconsistent length, time base or units.")
+            samples[i] = channel["data"][:]
+        if not np.isfinite(samples).all():
+            raise ValueError("Invalid voltage samples.")
+        return str(src.attrs["device"]), str(group["metadata"].attrs["date"]), rate, samples, delay
 
 
 def main():

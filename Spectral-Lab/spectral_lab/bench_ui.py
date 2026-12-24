@@ -1,13 +1,12 @@
 """Input-only hardware commissioning, isolated from the simulated test article."""
 
-from datetime import datetime, timezone
-
 import numpy as np
 from PyQt6 import QtCore as C, QtWidgets as W
 
 from . import __version__
 from .bench import CHANNEL_PLAN, environment, inventory
-from .capture import COUNT, save_snapshot
+from .capture import (COUNT, SETTLE_SECONDS, TAIL_SECONDS, load_snapshot, save_snapshot,
+                      voltage_summary)
 from .ni_windows import Driver, isolated_snapshot
 from .plots import BLUE, MINT, GOLD, chart, trace
 
@@ -37,12 +36,16 @@ def message(text, name=""):
 
 
 class HardwareCheck(W.QDialog):
+    settling = C.pyqtSignal(int)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Spectral Lab v{__version__}  /  USB-4431 hardware check")
-        self.resize(1000, 640)
-        self.setMinimumSize(875, 565)
+        self.resize(1040, 675)
+        self.setMinimumSize(925, 610)
         self.job = self.passed = self.record = None
+        self.replay = self.unsaved = False
+        self.settling.connect(self.show_countdown)
         self.log = []
         root = W.QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 14)
@@ -80,6 +83,11 @@ class HardwareCheck(W.QDialog):
         column.addWidget(message("03     CHECK DATA TRANSFER", "tag"))
         column.addWidget(message("AI0 – AI3     /     AC coupled     /     ±10 V\n"
                                  "12.8 kS/s per channel     /     2 s", "muted"))
+        self.settle = W.QCheckBox(f"Wait {SETTLE_SECONDS} s for AC settling")
+        self.settle.setChecked(True)
+        self.settle.setToolTip("Wait after the driver commits the AC inputs. "
+                               "Uncheck for a quick transfer test that includes startup.")
+        column.addWidget(self.settle)
         self.capture = W.QPushButton("Capture 2 seconds")
         self.capture.setObjectName("primary")
         self.capture.clicked.connect(self.acquire)
@@ -100,6 +108,9 @@ class HardwareCheck(W.QDialog):
         self.plots = []
         page = W.QWidget()
         plots = W.QVBoxLayout(page)
+        self.tail = W.QCheckBox("Zoom to final 100 ms")
+        self.tail.toggled.connect(self.zoom_record)
+        plots.addWidget(self.tail)
         for i in range(4):
             g = chart(f"AI{i}", "V", "Time" if i == 3 else "", "s" if i == 3 else "")
             if i:
@@ -117,6 +128,9 @@ class HardwareCheck(W.QDialog):
         self.tabs.addTab(self.details, "Software and kit")
         bottom = W.QHBoxLayout()
         bottom.addWidget(message("An open input can float. This check only verifies data transfer.", "muted"), 1)
+        self.open = W.QPushButton("Open voltage record…")
+        self.open.clicked.connect(self.open_record)
+        bottom.addWidget(self.open)
         copy = W.QPushButton("Copy results")
         copy.clicked.connect(lambda: W.QApplication.clipboard().setText(self.events.toPlainText()))
         bottom.addWidget(copy)
@@ -139,9 +153,11 @@ class HardwareCheck(W.QDialog):
         self.selector.setEnabled(ready)
         self.empty.setEnabled(ready)
         self.scan.setEnabled(idle)
+        self.open.setEnabled(idle)
+        self.settle.setEnabled(ready)
         self.test.setEnabled(ready and self.empty.isChecked())
         self.capture.setEnabled(self.test.isEnabled() and self.passed == device)
-        self.save.setEnabled(idle and self.record is not None)
+        self.save.setEnabled(idle and self.record is not None and not self.replay)
 
     def note(self, text):
         self.log.append(text)
@@ -206,35 +222,85 @@ class HardwareCheck(W.QDialog):
         device = self.selector.currentData()
         if not self.empty.isChecked() or not device or self.passed != device:
             return
-        self.note(f"Preparing {device.name}   /   AI0 to AI3   /   excitation off")
+        settle = self.settle.isChecked()
+        delay = SETTLE_SECONDS if settle else 0
+        self.note(f"Preparing {device.name}   /   AI0 to AI3   /   excitation off   /   wait {delay} s")
         # Keep the last completed capture available to save even if a later read fails.
         def read():
-            start = datetime.now(timezone.utc).isoformat()
-            rate, data = isolated_snapshot(device)
-            return device.name, start, rate, data
-        self.execute("Collecting voltage samples…", read, self.display)
+            rate, data, start = isolated_snapshot(device, settle=settle, countdown=self.settling.emit)
+            return device.name, start, rate, data, delay
+        self.execute("Setting up AC inputs…" if settle else "Collecting voltage samples…",
+                     read, self.display)
 
-    def display(self, record):
-        name, start, rate, data = self.record = record
+    def show_countdown(self, remaining):
+        if self.job is not None:
+            self.status.setText(f"AC settling   /   {remaining} s until capture" if remaining
+                                else "Collecting voltage samples…")
+
+    def display(self, record, *, replay=False):
+        name, start, rate, data, delay = self.record = record
+        self.replay, self.unsaved = replay, not replay
         seconds = np.arange(COUNT) / rate
-        self.note(f"{name}   /   {start}\n{COUNT:,} samples per channel at {rate:g} samples/s")
+        mode = "File replay" if replay else "Capture"
+        wait = "unrecorded" if delay is None else f"{delay:g} s"
+        self.note(f"{mode}   /   {name}   /   {start}\n{COUNT:,} samples per channel at "
+                  f"{rate:g} samples/s   /   AC wait {wait}")
+        results = ["Input   Peak (V)    RMS (V)    Last 100 ms mean (mV)    AC RMS (µV)"]
+        for i, (peak, rms, mean, ac) in enumerate(voltage_summary(data, rate)):
+            results.append(f"AI{i}   {peak:10.5g} {rms:10.5g} {mean*1e3:21.5g} {ac*1e6:15.5g}")
+        self.note("\n".join(results))
+        self.note("Peak and RMS include the entire record. AC RMS removes the final 100 ms "
+                  "mean and uses only that interval. Open inputs cannot establish a noise floor.")
         for i, (g, y, color) in enumerate(zip(self.plots, data, (MINT, GOLD, BLUE, "#c49bfa"))):
             g.clear()
             trace(g, seconds, y, color)
-            self.note(f"AI{i}    Peak {abs(y).max():.5g} V    RMS {np.sqrt(np.mean(y*y)):.5g} V")
-        self.plots[0].setXRange(0, COUNT / rate, padding=0)
-        self.status.setText(f"Received {COUNT:,} samples on each input at {rate:g} samples/s.")
+        self.tail.setChecked(False)
+        self.zoom_record(False)
+        self.status.setText(f"File replay   /   {name}   /   {start}" if replay else
+                            f"Received {COUNT:,} samples on each input at {rate:g} samples/s.")
         self.tabs.setTabEnabled(1, True)
-        self.tabs.setTabText(1, f"Last record · {name}")
+        self.tabs.setTabText(1, f"{'Replay' if replay else 'Last record'} · {name}")
         self.tabs.setCurrentIndex(1)
+
+    def zoom_record(self, tail):
+        if self.record is None:
+            return
+        _, _, rate, data, _ = self.record
+        start = COUNT - round(TAIL_SECONDS * rate) if tail else 0
+        self.plots[0].setXRange(start / rate, COUNT / rate, padding=0)
+        for g, y in zip(self.plots, data[:, start:]):
+            lo, hi = y.min(), y.max()
+            pad = max((hi - lo) * 0.08, 1e-6)
+            g.setYRange(lo - pad, hi + pad, padding=0)
+
+    def open_record(self):
+        path, _ = W.QFileDialog.getOpenFileName(self, "Replay voltage check", "",
+                                                "HDF5 (*.h5 *.hdf5)")
+        if not path:
+            return
+        try:
+            record = load_snapshot(path)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.status.setText(f"Could not open voltage record. {exc}")
+            return
+        if self.unsaved and W.QMessageBox.question(
+                self, "Unsaved capture", "Replace the unsaved capture with this file?",
+                W.QMessageBox.StandardButton.Yes | W.QMessageBox.StandardButton.No,
+                W.QMessageBox.StandardButton.No) != W.QMessageBox.StandardButton.Yes:
+            return
+        self.empty.setChecked(False)
+        self.passed = None
+        self.display(record, replay=True)
+        self.controls()
 
     def save_record(self):
         path, _ = W.QFileDialog.getSaveFileName(self, "Save new voltage file",
                                                 "usb4431-check.h5", "HDF5 (*.h5)")
         if path:
-            name, start, rate, data = self.record
+            name, start, rate, data, delay = self.record
             try:
-                save_snapshot(path, name, rate, data, started=start)
+                save_snapshot(path, name, rate, data, started=start, settle_seconds=delay)
+                self.unsaved = False
                 self.status.setText("Voltage file saved. Open it in Spectral Edge.")
             except FileExistsError:
                 self.status.setText("Choose a new filename. The existing record was preserved.")

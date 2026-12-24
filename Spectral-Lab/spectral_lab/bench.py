@@ -7,8 +7,8 @@ import sys
 # Planning inventory only. Deliberately separate from the simulation.
 CHANNEL_PLAN = (
     ("AI0", "PCB 086B02", "Identify head and tip, verify mV/N or mV/lbf"),
-    ("AI1", "PCB 303A03", "Verify serial, lead polarity and mV/g"),
-    ("AI2", "PCB 301A07 ?", "Confirm model, excitation and mV/g"),
+    ("AI1", "PCB 303A03", "10-32 plug to 070A02 adapter. Verify polarity and mV/g"),
+    ("AI2", "PCB 302A07", "Check cable, excitation and serial-specific mV/g"),
     ("AI3", "Spare", "Leave disconnected"),
 )
 

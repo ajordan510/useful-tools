@@ -1,4 +1,4 @@
-"""Native, offline impact workbench. Run with python -m spectral_lab."""
+"""Spectral Lab desktop. Run with python -m spectral_lab."""
 
 import sys
 
@@ -306,8 +306,12 @@ def main():
     if "--hardware" in sys.argv:
         window = HardwareCheck()
         window.setStyleSheet(STYLE)
-    else:
+    elif "--impact" in sys.argv:
         window = Workbench()
+    else:
+        from .studio import Studio
+        app.setStyleSheet(STYLE)
+        window = Studio()
     window.show()
     sys.exit(app.exec())
 
